@@ -392,9 +392,34 @@ async function processTranscriptions(){
   processingQueue = false;
 }
 
+let lastTranscriptKey = '';
+let lastTranscriptAt = 0;
+
 function handle(text){
   text = String(text || '').replace(/\\s+/g, ' ').trim();
   if (!text) return;
+
+  // Whisper Tiny can hallucinate this exact phrase on silence or room noise.
+  // Ignore the standalone phrase, but allow it inside a real triggered sentence
+  // such as "hey chat, thank you".
+  const transcriptKey = text.toLocaleLowerCase()
+    .replace(/[^\\p{L}\\p{N} ]/gu, ' ')
+    .replace(/\\s+/g, ' ').trim();
+  if (/^(thank you|thanks you|thank you very much|thanks for watching)$/.test(transcriptKey)) {
+    log('Ignored likely Whisper silence hallucination: "' + text + '"', 'skip', 'Filtered');
+    return;
+  }
+
+  // Consecutive audio chunks often contain overlapping/repeated recognition.
+  // Never post the exact same transcript repeatedly within 15 seconds.
+  const now = Date.now();
+  if (transcriptKey && transcriptKey === lastTranscriptKey && now - lastTranscriptAt < 15000) {
+    log('Ignored repeated transcript: "' + text + '"', 'skip', 'Duplicate');
+    return;
+  }
+  lastTranscriptKey = transcriptKey;
+  lastTranscriptAt = now;
+
   $('heard').textContent = text;
 
   if (cfg.all) {
