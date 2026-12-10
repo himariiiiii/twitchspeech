@@ -251,66 +251,111 @@ function sendManual(){ const v = $('manual').value; if (v.trim()) { send(v, 'typ
 $('manualSend').onclick = sendManual;
 $('manual').addEventListener('keydown', e => { if (e.key === 'Enter') sendManual(); });
 
-// ---------- speech ----------
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, listening = false, startedAt = 0, fastFails = 0;
-function handle(text){
-  $('heard').textContent = text;
-  if (cfg.all) { queue(text); return; }
-  const low = text.toLowerCase(), trig = cfg.trigger.trim().toLowerCase();
-  if (trig) {
-    const i = low.indexOf(trig);
-    if (i >= 0) {
-      const msg = text.slice(i + trig.length).replace(/^[\s,.:;!?\-、。]+/, '');
-      if (msg) send(msg, 'voice'); else log('Heard the trigger but nothing after it', 'skip', 'Skipped');
-      return;
-    }
-  }
-  if (cfg.quick) {
-    for (const p of phrases) {
-      const s = (p.say || '').trim().toLowerCase();
-      if (s && p.send && low.includes(s)) { send(p.send, 'phrase'); return; }
-    }
-  }
-}
+// ---------- speech-to-text backend ----------
+// Audio is transcribed server-side so the browser does not depend on Chrome's
+// remote SpeechRecognition service and no provider key is exposed to the page.
+let recorder = null, listening = false, recordingTimer = null;
+const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+  ? 'audio/webm;codecs=opus'
+  : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
+
 function updateMic(){
   $('mic').classList.toggle('on', listening);
   $('mic').textContent = listening ? 'Listening' : 'Start mic';
   $('mic').setAttribute('aria-pressed', String(listening));
 }
-function startMic(){
-  if (!SR) { $('hint').textContent = 'This browser has no speech recognition. Use Chrome or Edge.'; return; }
-  rec = new SR(); rec.continuous = true; rec.interimResults = true; rec.lang = cfg.lang;
-  rec.onresult = e => {
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const r = e.results[i], t = r[0].transcript.trim();
-      if (r.isFinal) { if (t) handle(t); } else if (t) $('heard').textContent = t + '…';
-    }
-  };
-  rec.onend = () => {
-    if (!listening) return;
-    // if it keeps ending right after starting, back off and then give up instead of looping
-    fastFails = (Date.now() - startedAt < 2000) ? fastFails + 1 : 0;
-    if (fastFails >= 4) {
-      listening = false; updateMic();
-      $('hint').textContent = 'The mic keeps stopping. Open this page through http://localhost (see the note below), allow the mic, then click Start mic.';
-      return;
-    }
-    setTimeout(() => { if (!listening) return; startedAt = Date.now(); try { rec.start(); } catch(e){} }, 250 + fastFails * 750);
-  };
-  rec.onerror = e => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-      listening = false; updateMic();
-      $('hint').textContent = 'Mic blocked. Allow microphone access for this page, then click Start mic.';
-    } else if (e.error === 'network') {
-      $('hint').textContent = 'Speech service unreachable. Check your internet connection.';
-    }
-  };
-  $('hint').textContent = '';
-  listening = true; fastFails = 0; startedAt = Date.now(); updateMic();
-  try { rec.start(); } catch(e){}
+
+function showSpeechError(message){
+  $('hint').textContent = message;
+  log(message, 'err', 'Speech');
 }
-function stopMic(silent){ listening = false; if (rec) { rec.onend = null; try { rec.stop(); } catch(e){} } updateMic(); }
+
+async function transcribe(blob){
+  if (!blob || !blob.size) return;
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+    const response = await fetch('/api/transcribe', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({audio:dataUrl, mimeType:blob.type || mimeType || 'audio/webm', language:cfg.lang})
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      if (response.status === 503) throw new Error('Speech backend is not configured yet. Add OPENAI_API_KEY in Vercel → Settings → Environment Variables, then redeploy.');
+      throw new Error(data.error || 'Transcription failed (' + response.status + ').');
+    }
+    const text = (data.text || '').trim();
+    if (text) handle(text);
+  } catch (error) {
+    if (listening) showSpeechError(error.message || 'Could not reach the transcription server. Check your connection.');
+  }
+}
+
+function startRecorder(stream){
+  if (!listening) return;
+  try {
+    recorder = new MediaRecorder(stream, mimeType ? {mimeType} : undefined);
+  } catch (error) {
+    listening = false; updateMic();
+    stream.getTracks().forEach(track => track.stop());
+    showSpeechError('This browser cannot record microphone audio. Try the latest Chrome or Edge.');
+    return;
+  }
+  let chunks = [];
+  recorder.ondataavailable = event => { if (event.data && event.data.size) chunks.push(event.data); };
+  recorder.onerror = () => showSpeechError('Microphone recording failed. Check microphone permissions.');
+  recorder.onstop = () => {
+    const blob = new Blob(chunks, {type:recorder.mimeType || mimeType || 'audio/webm'});
+    chunks = [];
+    if (listening) startRecorder(stream);
+    if (blob.size) transcribe(blob);
+  };
+  recorder.start();
+  // Each segment is a standalone recording that the transcription API can decode.
+  recordingTimer = setTimeout(() => {
+    if (recorder && recorder.state === 'recording') recorder.stop();
+  }, 5000);
+}
+
+async function startMic(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+    showSpeechError('Microphone recording is unavailable. Open this site in HTTPS using Chrome or Edge.');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio:{
+      echoCancellation:true, noiseSuppression:true, autoGainControl:true
+    }});
+    listening = true; updateMic(); $('hint').textContent = 'Listening — transcribing in short segments…';
+    startRecorder(stream);
+  } catch (error) {
+    listening = false; updateMic();
+    showSpeechError(error.name === 'NotAllowedError'
+      ? 'Microphone blocked. Allow microphone access for this site, then click Start mic.'
+      : 'Could not access the microphone. Check that it is connected and not being used exclusively by another app.');
+  }
+}
+
+function stopMic(){
+  listening = false;
+  clearTimeout(recordingTimer); recordingTimer = null;
+  if (recorder && recorder.state !== 'inactive') {
+    const stream = recorder.stream;
+    recorder.onstop = () => {
+      if (stream) stream.getTracks().forEach(track => track.stop());
+    };
+    try { recorder.stop(); } catch(e) { if (stream) stream.getTracks().forEach(track => track.stop()); }
+  } else if (recorder && recorder.stream) {
+    recorder.stream.getTracks().forEach(track => track.stop());
+  }
+  updateMic();
+  $('hint').textContent = 'Microphone stopped.';
+}
 $('mic').onclick = () => listening ? stopMic() : startMic();
 if (location.protocol === 'file:') {
   $('fileNote').hidden = false;
