@@ -357,7 +357,7 @@ async function processTranscriptions(){
       $('hint').textContent = 'Checking for speech…';
       const pcm = await extractSpeechPCM(blob);
       // Skip silence and background noise entirely; never ask Whisper to guess.
-      if (!pcm || pcm.length < 3200) continue;
+      if (!pcm || pcm.length < 3200) { if (listening) $('hint').textContent = 'Listening — waiting for speech.'; continue; }
       $('hint').textContent = 'Transcribing locally with Whisper Tiny…';
       activeStream = whisper.transcribePCM(pcm, {
         onProgress: ({stage, progress}) => {
