@@ -288,6 +288,60 @@ function enqueueTranscription(blob){
   processTranscriptions();
 }
 
+// Energy-based voice activity detection. Whisper is prone to inventing phrases
+// such as "Thank you" when asked to transcribe silence/background noise.
+async function extractSpeechPCM(blob){
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return null;
+  const audioContext = new AudioContextClass();
+  try {
+    const decoded = await audioContext.decodeAudioData(await blob.arrayBuffer());
+    const channels = Array.from({length:decoded.numberOfChannels}, (_,i) => decoded.getChannelData(i));
+    const mono = new Float32Array(decoded.length);
+    for (const channel of channels) {
+      for (let i=0;i<mono.length;i++) mono[i] += channel[i] / channels.length;
+    }
+
+    const frameSize = Math.max(1, Math.floor(decoded.sampleRate * 0.02));
+    const levels = [];
+    for (let start=0;start<mono.length;start+=frameSize) {
+      const end = Math.min(mono.length,start+frameSize);
+      let sum = 0;
+      for (let i=start;i<end;i++) sum += mono[i]*mono[i];
+      levels.push(Math.sqrt(sum / (end-start)));
+    }
+    if (!levels.length) return null;
+    const sorted = [...levels].sort((a,b)=>a-b);
+    const noiseFloor = sorted[Math.floor((sorted.length-1)*0.2)] || 0;
+    const threshold = Math.max(0.008, noiseFloor*2.5);
+    const voiced = levels.map(level => level > threshold && level > 0.012);
+    const voicedFrames = voiced.reduce((n,v)=>n+(v?1:0),0);
+    const peak = Math.max(...levels);
+    // Require at least 200 ms of real energy above the estimated noise floor.
+    if (voicedFrames < 10 || peak < 0.022) return null;
+
+    let first = voiced.findIndex(Boolean);
+    let last = voiced.lastIndexOf(true);
+    const padding = Math.floor(0.3 * decoded.sampleRate);
+    const from = Math.max(0, first*frameSize-padding);
+    const to = Math.min(mono.length, (last+1)*frameSize+padding);
+    const trimmed = mono.slice(from,to);
+
+    // BrowserWhisper's PCM interface expects mono 16 kHz float samples.
+    const targetLength = Math.max(1, Math.round(trimmed.length*16000/decoded.sampleRate));
+    const pcm = new Float32Array(targetLength);
+    const ratio = decoded.sampleRate/16000;
+    for (let i=0;i<targetLength;i++) {
+      const position=i*ratio, left=Math.floor(position), right=Math.min(left+1,trimmed.length-1);
+      const fraction=position-left;
+      pcm[i]=trimmed[left]*(1-fraction)+trimmed[right]*fraction;
+    }
+    return pcm;
+  } finally {
+    await audioContext.close().catch(()=>{});
+  }
+}
+
 async function processTranscriptions(){
   if (processingQueue) return;
   processingQueue = true;
@@ -300,9 +354,12 @@ async function processTranscriptions(){
         whisper = new BrowserWhisper({model:'whisper-tiny', language});
         whisperLanguage = language;
       }
+      $('hint').textContent = 'Checking for speech…';
+      const pcm = await extractSpeechPCM(blob);
+      // Skip silence and background noise entirely; never ask Whisper to guess.
+      if (!pcm || pcm.length < 3200) continue;
       $('hint').textContent = 'Transcribing locally with Whisper Tiny…';
-      const file = new File([blob], 'speech.webm', {type:blob.type || 'audio/webm'});
-      activeStream = whisper.transcribe(file, {
+      activeStream = whisper.transcribePCM(pcm, {
         onProgress: ({stage, progress}) => {
           if (!listening) return;
           const pct = Number.isFinite(progress) ? ' ' + Math.round(progress * 100) + '%' : '';
