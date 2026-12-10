@@ -312,13 +312,24 @@ async function extractSpeechPCM(blob){
     }
     if (!levels.length) return null;
     const sorted = [...levels].sort((a,b)=>a-b);
-    const noiseFloor = sorted[Math.floor((sorted.length-1)*0.2)] || 0;
-    const threshold = Math.max(0.008, noiseFloor*2.5);
-    const voiced = levels.map(level => level > threshold && level > 0.012);
+    const percentile = p => sorted[Math.min(sorted.length-1, Math.floor((sorted.length-1)*p))] || 0;
+    const noiseFloor = percentile(0.35);
+    const upperLevel = percentile(0.95);
+    // Use a stricter adaptive gate: ordinary room noise and PC fans should not
+    // count as speech just because the microphone's auto-gain raises their level.
+    const threshold = Math.max(0.014, noiseFloor*3.2);
+    const voiced = levels.map(level => level > threshold);
     const voicedFrames = voiced.reduce((n,v)=>n+(v?1:0),0);
     const peak = Math.max(...levels);
-    // Require at least 200 ms of real energy above the estimated noise floor.
-    if (voicedFrames < 10 || peak < 0.022) return null;
+    const voicedRatio = voicedFrames / levels.length;
+    const dynamicRange = upperLevel / Math.max(noiseFloor, 0.003);
+    // Reject steady noise, low-level ambience, and very short spikes.
+    if (voicedFrames < 15 || peak < 0.035 || voicedRatio > 0.72 || voicedRatio < 0.035 || dynamicRange < 3.0) return null;
+
+    // Require several separated speech-like bursts rather than a single click/pop.
+    let transitions = 0;
+    for (let i=1;i<voiced.length;i++) if (voiced[i] !== voiced[i-1]) transitions++;
+    if (transitions < 3) return null;
 
     let first = voiced.findIndex(Boolean);
     let last = voiced.lastIndexOf(true);
@@ -443,10 +454,10 @@ async function startMic(){
   }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({audio:{
-      echoCancellation:true, noiseSuppression:true, autoGainControl:true
+      echoCancellation:true, noiseSuppression:true, autoGainControl:false
     }});
     listening = true; updateMic();
-    $('hint').textContent = 'Listening — first use downloads Whisper Tiny (~120 MB). Audio stays on this PC.';
+    $('hint').textContent = 'Listening — speech filter is active. First use downloads Whisper Tiny (~120 MB). Audio stays on this PC.';
     startRecorder(stream);
   } catch (error) {
     listening = false; updateMic();
