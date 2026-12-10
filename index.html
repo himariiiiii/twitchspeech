@@ -382,7 +382,11 @@ async function processTranscriptions(){
       for await (const segment of activeStream) transcript += (segment.text || '') + ' ';
       activeStream = null;
       transcript = transcript.trim();
-      if (transcript) handle(transcript);
+      if (transcript) {
+        const corrected = autocorrectTranscript(transcript);
+        if (corrected !== transcript) log('Corrected: ' + transcript + ' → ' + corrected, 'skip', 'Autocorrect');
+        handle(corrected);
+      }
       if (listening) $('hint').textContent = 'Listening — speech is processed locally on this PC.';
     } catch (error) {
       activeStream = null;
@@ -394,6 +398,39 @@ async function processTranscriptions(){
 
 let lastTranscriptKey = '';
 let lastTranscriptAt = 0;
+
+// Small offline autocorrect pass for common speech-recognition mistakes.
+// Keep this conservative: only replace known variants, never guess arbitrary words.
+function autocorrectTranscript(input){
+  if (!input || !/^en(?:-|$)/i.test(cfg.lang || 'en-US')) return input;
+  let text = String(input).replace(/\s+/g, ' ').trim();
+  const corrections = [
+    [/\bstrong hold\b/gi, 'stronghold'],
+    [/\bstrong holds\b/gi, 'strongholds'],
+    [/\bover world\b/gi, 'overworld'],
+    [/\bender pearls?\b/gi, m => m.toLowerCase().endsWith('s') ? 'ender pearls' : 'ender pearl'],
+    [/\bender eyes?\b/gi, m => m.toLowerCase().endsWith('s') ? 'ender eyes' : 'ender eye'],
+    [/\bblaze rods?\b/gi, m => m.toLowerCase().endsWith('s') ? 'blaze rods' : 'blaze rod'],
+    [/\bnether right\b/gi, 'netherite'],
+    [/\bnetherite ingots?\b/gi, m => m.toLowerCase().endsWith('s') ? 'netherite ingots' : 'netherite ingot'],
+    [/\bbastian\b/gi, 'bastion'],
+    [/\bbastions\b/gi, 'bastions'],
+    [/\bfort res\b/gi, 'fortress'],
+    [/\bfortresses\b/gi, 'fortresses'],
+    [/\bpig lens\b/gi, 'piglins'],
+    [/\bpiglin's\b/gi, 'piglins'],
+    [/\bblind travel\b/gi, 'blind travel'],
+    [/\bm c s r\b/gi, 'MCSR'],
+    [/\bminecraft speed running\b/gi, 'Minecraft speedrunning'],
+    [/\bspeed running\b/gi, 'speedrunning'],
+    [/\bresetting\b/gi, 'resetting']
+  ];
+  for (const [pattern, replacement] of corrections) text = text.replace(pattern, replacement);
+  // Capitalize the start of a sentence and the standalone pronoun "I".
+  text = text.replace(/(^|[.!?]\s+)([a-z])/g, (_, prefix, letter) => prefix + letter.toUpperCase());
+  text = text.replace(/\bi\b/g, 'I');
+  return text;
+}
 
 function handle(text){
   text = String(text || '').replace(/\\s+/g, ' ').trim();
