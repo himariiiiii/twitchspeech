@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice to Twitch Chat</title>
+<style>
+:root{--bg:#ffeef4;--panel:#fff9fb;--field:#ffffff;--line:#f4c6d7;--text:#4b2840;--mute:#85586f;--accent:#cc4d86;--ink:#b03a6c;--live:#ee8a5f;--ok:#2a9170;--bad:#d6405a;color-scheme:light}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 "Segoe UI",system-ui,-apple-system,sans-serif}
+main{max-width:720px;margin:0 auto;padding:20px 16px 48px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+h1{font:700 22px/1.2 Bahnschrift,"Segoe UI",system-ui,sans-serif;margin:0;letter-spacing:.2px}
+h2{font:600 16px/1.2 Bahnschrift,"Segoe UI",system-ui,sans-serif;margin:0 0 12px}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border:1px solid var(--line);border-radius:999px;font-size:13px;color:var(--mute);background:var(--panel)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--mute)}
+.pill.ok .dot{background:var(--ok)}.pill.wait .dot{background:var(--live)}.pill.bad .dot{background:var(--bad)}
+.pill.ok{color:var(--text)}
+section{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 2px 0 rgba(204,77,134,.08)}
+.stage{display:flex;align-items:center;gap:18px}
+#mic{flex:none;width:84px;height:84px;border-radius:50%;border:2px solid var(--accent);background:transparent;color:var(--text);font:600 14px Bahnschrift,"Segoe UI",sans-serif;cursor:pointer;position:relative}
+#mic:hover{background:rgba(204,77,134,.12)}
+#mic.on{border-color:var(--live);background:rgba(238,138,95,.18)}
+#mic.on::after{content:"";position:absolute;inset:-8px;border-radius:50%;border:2px solid var(--live);opacity:0;animation:ring 1.8s ease-out infinite}
+@keyframes ring{0%{transform:scale(.9);opacity:.7}100%{transform:scale(1.25);opacity:0}}
+.say{min-width:0;flex:1}
+.say .lbl{color:var(--mute);font-size:13px}
+#heard{font-size:17px;min-height:26px;overflow-wrap:anywhere}
+#hint{color:var(--mute);font-size:13px;margin-top:4px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:560px){.grid{grid-template-columns:1fr}.stage{flex-direction:column;align-items:flex-start}}
+label{display:block;font-size:13px;color:var(--mute);margin-bottom:4px}
+input,select,button.btn{font:inherit;color:var(--text);background:var(--field);border:1px solid var(--line);border-radius:10px;padding:8px 10px;width:100%}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button.btn{width:auto;cursor:pointer;background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.btn.ghost{background:transparent;color:var(--text);border-color:var(--line)}
+button.btn:hover{filter:brightness(1.1)}
+.row{display:flex;gap:8px;align-items:center}
+.row+.row{margin-top:8px}
+.help{font-size:13px;color:var(--mute);margin:10px 0 0}
+.help a{color:var(--ink)}
+.check{display:flex;gap:8px;align-items:center;margin-top:12px;color:var(--text);font-size:14px}
+.check input{width:auto}
+.x{width:36px!important;flex:none;padding:8px 0!important;text-align:center}
+#log{list-style:none;margin:0;padding:0;max-height:260px;overflow:auto}
+#log li{display:flex;gap:10px;padding:6px 0;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}
+#log li:first-child{border-top:0}
+#log time{color:var(--mute);flex:none;font-variant-numeric:tabular-nums}
+.tag{flex:none;font-size:12px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--mute);align-self:flex-start}
+.tag.sent{color:var(--ok);border-color:var(--ok)}.tag.skip{color:var(--live);border-color:var(--live)}.tag.err{color:var(--bad);border-color:var(--bad)}
+.empty{color:var(--mute);font-size:14px}
+@media(prefers-reduced-motion:reduce){#mic.on::after{animation:none;opacity:.5;transform:scale(1.1)}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Voice to Twitch Chat</h1>
+  <span id="conn" class="pill"><span class="dot"></span><span id="connText">Not connected</span></span>
+</header>
+
+<section id="fileNote" hidden style="border-color:var(--live)">
+  <h2>Opened as a file: the mic will keep asking for permission</h2>
+  <p class="help" style="margin:0">Chrome doesn't remember mic access for files opened from disk. To fix it, open a terminal in this file's folder, run <b>python -m http.server 8000</b>, then visit <b>http://localhost:8000/twitch-voice-chat.html</b> and click Allow once.</p>
+</section>
+
+<section>
+  <div class="stage">
+    <button id="mic" type="button" aria-pressed="false">Start mic</button>
+    <div class="say">
+      <div class="lbl">Last thing I heard</div>
+      <div id="heard">Nothing yet</div>
+      <div id="hint"></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Twitch account</h2>
+  <div class="grid">
+    <div><label for="user">Your Twitch username</label><input id="user" autocomplete="off" spellcheck="false"></div>
+    <div><label for="channel">Channel to chat in</label><input id="channel" autocomplete="off" spellcheck="false" placeholder="usually your own"></div>
+  </div>
+  <div style="margin-top:12px"><label for="token">OAuth token</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="paste token, scopes: chat:read chat:edit"></div>
+  <p class="help">Get a token at <a href="https://twitchtokengenerator.com" target="_blank" rel="noopener">twitchtokengenerator.com</a> with the chat:read and chat:edit scopes. It stays in this browser on your PC and is only sent to Twitch.</p>
+  <div class="row" style="margin-top:12px">
+    <button id="connect" class="btn" type="button">Connect</button>
+    <button id="disconnect" class="btn ghost" type="button">Disconnect</button>
+  </div>
+</section>
+
+<section>
+  <h2>Trigger word</h2>
+  <label class="check" style="margin:0 0 14px"><input id="all" type="checkbox"> Send every word I say (ignores the trigger word and quick phrases)</label>
+  <div class="grid">
+    <div><label for="trigger">Say this, then your message</label><input id="trigger" autocomplete="off" spellcheck="false"></div>
+    <div><label for="lang">Speech language</label>
+      <select id="lang"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="ja-JP">日本語</option><option value="es-ES">Español</option><option value="ko-KR">한국어</option><option value="fr-FR">Français</option><option value="de-DE">Deutsch</option></select>
+    </div>
+  </div>
+  <div style="margin-top:12px;max-width:50%"><label for="cooldown">Seconds between messages</label><input id="cooldown" type="number" min="1" max="60"></div>
+  <p class="help">Example: say “<span id="ex">hey chat</span> that boss was insane” and “that boss was insane” is posted.</p>
+</section>
+
+<section>
+  <h2>Quick phrases</h2>
+  <div id="phrases"></div>
+  <div class="row" style="margin-top:10px"><button id="addPhrase" class="btn ghost" type="button">Add phrase</button></div>
+  <label class="check"><input id="quick" type="checkbox"> Post these whenever I say the phrase, no trigger word needed</label>
+</section>
+
+<section>
+  <h2>Send by typing</h2>
+  <div class="row"><input id="manual" placeholder="Type a message" autocomplete="off"><button id="manualSend" class="btn" type="button">Send</button></div>
+</section>
+
+<section>
+  <h2>Activity</h2>
+  <ul id="log"><li class="empty">Messages you send will show up here.</li></ul>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d){ try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch(e){ return d; } },
+  set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){} }
+};
+const cfg = Object.assign({user:'', token:'', channel:'', trigger:'hey chat', lang:'en-US', cooldown:3, quick:true, all:false}, store.get('cfg', {}));
+let phrases = store.get('phrases', [{say:'good game', send:'GG'}, {say:"let's go", send:'LETS GOOO'}]);
+
+// ---------- settings ----------
+const fields = ['user','token','channel','trigger','lang','cooldown'];
+fields.forEach(f => {
+  $(f).value = cfg[f];
+  $(f).addEventListener('input', () => {
+    cfg[f] = f === 'cooldown' ? Math.max(1, Number($(f).value) || 3) : $(f).value.trim();
+    store.set('cfg', cfg);
+    if (f === 'trigger') $('ex').textContent = cfg.trigger || 'your trigger';
+    if (f === 'lang' && listening) { stopMic(true); startMic(); }
+  });
+});
+$('quick').checked = cfg.quick;
+$('quick').addEventListener('change', () => { cfg.quick = $('quick').checked; store.set('cfg', cfg); });
+$('ex').textContent = cfg.trigger || 'your trigger';
+$('all').checked = cfg.all;
+$('all').addEventListener('change', () => {
+  cfg.all = $('all').checked; store.set('cfg', cfg);
+  if (!cfg.all) { buf = []; clearTimeout(flushTimer); flushTimer = null; }
+});
+
+// Send-everything mode: speech is collected and posted in batches, one per cooldown.
+var buf = [], flushTimer = null;
+function queue(text){ buf.push(text); if (!flushTimer) scheduleFlush(); }
+function scheduleFlush(){
+  const wait = Math.max(0, cfg.cooldown * 1000 - (Date.now() - lastSent)) + 50;
+  flushTimer = setTimeout(() => { flushTimer = null; flush(); }, wait);
+}
+function flush(){
+  if (!buf.length) return;
+  const text = buf.join(' ').replace(/\s+/g, ' ').trim(); buf = [];
+  if (!text) return;
+  let chunk = text, rest = '';
+  if (text.length > 480) {
+    const cut = text.lastIndexOf(' ', 480);
+    chunk = text.slice(0, cut > 0 ? cut : 480);
+    rest = text.slice(chunk.length).trim();
+  }
+  send(chunk, 'voice');
+  if (rest) { buf.push(rest); scheduleFlush(); }
+}
+
+function renderPhrases(){
+  const box = $('phrases'); box.textContent = '';
+  phrases.forEach((p, i) => {
+    const row = document.createElement('div'); row.className = 'row';
+    const a = document.createElement('input'); a.placeholder = 'When I say…'; a.value = p.say;
+    const b = document.createElement('input'); b.placeholder = 'Post this'; b.value = p.send;
+    const x = document.createElement('button'); x.type = 'button'; x.className = 'btn ghost x'; x.textContent = '×'; x.setAttribute('aria-label', 'Remove phrase');
+    a.oninput = () => { p.say = a.value; store.set('phrases', phrases); };
+    b.oninput = () => { p.send = b.value; store.set('phrases', phrases); };
+    x.onclick = () => { phrases.splice(i, 1); store.set('phrases', phrases); renderPhrases(); };
+    row.append(a, b, x); box.append(row);
+  });
+}
+$('addPhrase').onclick = () => { phrases.push({say:'', send:''}); renderPhrases(); };
+renderPhrases();
+
+// ---------- log ----------
+function log(text, kind, tag){
+  const ul = $('log');
+  const empty = ul.querySelector('.empty'); if (empty) empty.remove();
+  const li = document.createElement('li');
+  const t = document.createElement('time'); t.textContent = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  const g = document.createElement('span'); g.className = 'tag ' + kind; g.textContent = tag;
+  const m = document.createElement('span'); m.textContent = text;
+  li.append(t, g, m); ul.prepend(li);
+  while (ul.children.length > 60) ul.lastChild.remove();
+}
+
+// ---------- twitch chat ----------
+let ws = null, joined = false, want = false, retry = 0, connState = 'off', lastSent = 0;
+const chan = () => cfg.channel.toLowerCase().replace(/^#/, '') || cfg.user.toLowerCase();
+function setConn(state, text){
+  connState = state;
+  $('conn').className = 'pill ' + state;
+  $('connText').textContent = text;
+}
+function connect(){
+  if (!cfg.user || !cfg.token) { setConn('bad', 'Add username and token'); return; }
+  want = true; retry = 0; openSocket();
+}
+function openSocket(){
+  if (ws) { ws.onclose = null; try { ws.close(); } catch(e){} }
+  setConn('wait', 'Connecting…');
+  ws = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
+  ws.onopen = () => {
+    ws.send('PASS oauth:' + cfg.token.replace(/^oauth:/i, ''));
+    ws.send('NICK ' + cfg.user.toLowerCase());
+    ws.send('JOIN #' + chan());
+  };
+  ws.onmessage = e => String(e.data).split('\r\n').forEach(line => {
+    if (!line) return;
+    if (line.startsWith('PING')) ws.send('PONG :tmi.twitch.tv');
+    else if (/^:\S+ 366 /.test(line)) { joined = true; retry = 0; setConn('ok', 'Connected to #' + chan()); }
+    else if (/Login authentication failed|Improperly formatted auth/.test(line)) { want = false; setConn('bad', 'Twitch rejected the token'); }
+    else if (/ NOTICE /.test(line) && joined) { const m = line.split(' :').slice(1).join(' :'); if (m) log(m, 'err', 'Twitch'); }
+  });
+  ws.onclose = () => {
+    joined = false;
+    if (want) { setConn('wait', 'Reconnecting…'); setTimeout(() => want && openSocket(), Math.min(30000, 2000 * ++retry)); }
+    else if (connState !== 'bad') setConn('off', 'Not connected');
+  };
+}
+function disconnect(){ want = false; if (ws) ws.close(); setConn('off', 'Not connected'); }
+$('connect').onclick = connect;
+$('disconnect').onclick = disconnect;
+
+function send(text, source){
+  // strip leading / and . so speech can never trigger a chat command
+  let msg = text.replace(/^[\/.\s]+/, '').slice(0, 480).trim();
+  if (!msg) return;
+  if (!joined) { log(msg, 'err', 'Not sent: not connected'); return; }
+  const wait = cfg.cooldown * 1000 - (Date.now() - lastSent);
+  if (wait > 0) { log(msg, 'skip', 'Skipped: cooldown'); return; }
+  ws.send('PRIVMSG #' + chan() + ' :' + msg);
+  lastSent = Date.now();
+  log(msg, 'sent', source === 'phrase' ? 'Phrase' : source === 'typed' ? 'Typed' : 'Voice');
+}
+function sendManual(){ const v = $('manual').value; if (v.trim()) { send(v, 'typed'); $('manual').value = ''; } }
+$('manualSend').onclick = sendManual;
+$('manual').addEventListener('keydown', e => { if (e.key === 'Enter') sendManual(); });
+
+// ---------- speech ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, listening = false, startedAt = 0, fastFails = 0;
+function handle(text){
+  $('heard').textContent = text;
+  if (cfg.all) { queue(text); return; }
+  const low = text.toLowerCase(), trig = cfg.trigger.trim().toLowerCase();
+  if (trig) {
+    const i = low.indexOf(trig);
+    if (i >= 0) {
+      const msg = text.slice(i + trig.length).replace(/^[\s,.:;!?\-、。]+/, '');
+      if (msg) send(msg, 'voice'); else log('Heard the trigger but nothing after it', 'skip', 'Skipped');
+      return;
+    }
+  }
+  if (cfg.quick) {
+    for (const p of phrases) {
+      const s = (p.say || '').trim().toLowerCase();
+      if (s && p.send && low.includes(s)) { send(p.send, 'phrase'); return; }
+    }
+  }
+}
+function updateMic(){
+  $('mic').classList.toggle('on', listening);
+  $('mic').textContent = listening ? 'Listening' : 'Start mic';
+  $('mic').setAttribute('aria-pressed', String(listening));
+}
+function startMic(){
+  if (!SR) { $('hint').textContent = 'This browser has no speech recognition. Use Chrome or Edge.'; return; }
+  rec = new SR(); rec.continuous = true; rec.interimResults = true; rec.lang = cfg.lang;
+  rec.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i], t = r[0].transcript.trim();
+      if (r.isFinal) { if (t) handle(t); } else if (t) $('heard').textContent = t + '…';
+    }
+  };
+  rec.onend = () => {
+    if (!listening) return;
+    // if it keeps ending right after starting, back off and then give up instead of looping
+    fastFails = (Date.now() - startedAt < 2000) ? fastFails + 1 : 0;
+    if (fastFails >= 4) {
+      listening = false; updateMic();
+      $('hint').textContent = 'The mic keeps stopping. Open this page through http://localhost (see the note below), allow the mic, then click Start mic.';
+      return;
+    }
+    setTimeout(() => { if (!listening) return; startedAt = Date.now(); try { rec.start(); } catch(e){} }, 250 + fastFails * 750);
+  };
+  rec.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      listening = false; updateMic();
+      $('hint').textContent = 'Mic blocked. Allow microphone access for this page, then click Start mic.';
+    } else if (e.error === 'network') {
+      $('hint').textContent = 'Speech service unreachable. Check your internet connection.';
+    }
+  };
+  $('hint').textContent = '';
+  listening = true; fastFails = 0; startedAt = Date.now(); updateMic();
+  try { rec.start(); } catch(e){}
+}
+function stopMic(silent){ listening = false; if (rec) { rec.onend = null; try { rec.stop(); } catch(e){} } updateMic(); }
+$('mic').onclick = () => listening ? stopMic() : startMic();
+if (location.protocol === 'file:') {
+  $('fileNote').hidden = false;
+}
+</script>
+</body>
+</html>
