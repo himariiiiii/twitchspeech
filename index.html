@@ -120,7 +120,8 @@ button.btn:hover{filter:brightness(1.1)}
 </section>
 </main>
 
-<script>
+<script type="module">
+import { BrowserWhisper } from 'browser-whisper';
 const $ = id => document.getElementById(id);
 const store = {
   get(k, d){ try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch(e){ return d; } },
@@ -137,7 +138,7 @@ fields.forEach(f => {
     cfg[f] = f === 'cooldown' ? Math.max(1, Number($(f).value) || 3) : $(f).value.trim();
     store.set('cfg', cfg);
     if (f === 'trigger') $('ex').textContent = cfg.trigger || 'your trigger';
-    if (f === 'lang' && listening) { stopMic(true); startMic(); }
+    if (f === 'lang' && listening) { stopMic(); resetWhisper(); startMic(); }
   });
 });
 $('quick').checked = cfg.quick;
@@ -251,10 +252,11 @@ function sendManual(){ const v = $('manual').value; if (v.trim()) { send(v, 'typ
 $('manualSend').onclick = sendManual;
 $('manual').addEventListener('keydown', e => { if (e.key === 'Enter') sendManual(); });
 
-// ---------- speech-to-text backend ----------
-// Audio is transcribed server-side so the browser does not depend on Chrome's
-// remote SpeechRecognition service and no provider key is exposed to the page.
+// ---------- local speech-to-text: Whisper in this browser ----------
+// Audio is processed on this device. No audio is sent to a transcription server.
 let recorder = null, listening = false, recordingTimer = null;
+let whisper = null, whisperLanguage = '', activeStream = null;
+let transcriptionQueue = [], processingQueue = false;
 const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
   ? 'audio/webm;codecs=opus'
   : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
@@ -270,68 +272,124 @@ function showSpeechError(message){
   log(message, 'err', 'Speech');
 }
 
-async function transcribe(blob){
+function resetWhisper(){
+  try { if (activeStream && typeof activeStream.cancel === 'function') activeStream.cancel(); } catch(e){}
+  activeStream = null;
+  if (whisper) {
+    try { whisper.dispose(); } catch(e){}
+  }
+  whisper = null;
+  whisperLanguage = '';
+}
+
+function enqueueTranscription(blob){
   if (!blob || !blob.size) return;
-  try {
-    const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-    const response = await fetch('/api/transcribe', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({audio:dataUrl, mimeType:blob.type || mimeType || 'audio/webm', language:cfg.lang})
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      if (response.status === 503) throw new Error('Speech backend is not configured yet. Add OPENAI_API_KEY in Vercel → Settings → Environment Variables, then redeploy.');
-      throw new Error(data.error || 'Transcription failed (' + response.status + ').');
+  transcriptionQueue.push(blob);
+  processTranscriptions();
+}
+
+async function processTranscriptions(){
+  if (processingQueue) return;
+  processingQueue = true;
+  while (transcriptionQueue.length) {
+    const blob = transcriptionQueue.shift();
+    try {
+      const language = (cfg.lang || 'en-US').split('-')[0];
+      if (!whisper || whisperLanguage !== language) {
+        resetWhisper();
+        whisper = new BrowserWhisper({model:'whisper-tiny', language});
+        whisperLanguage = language;
+      }
+      $('hint').textContent = 'Transcribing locally with Whisper Tiny…';
+      const file = new File([blob], 'speech.webm', {type:blob.type || 'audio/webm'});
+      activeStream = whisper.transcribe(file, {
+        onProgress: ({stage, progress}) => {
+          if (!listening) return;
+          const pct = Number.isFinite(progress) ? ' ' + Math.round(progress * 100) + '%' : '';
+          $('hint').textContent = (stage === 'loading' ? 'Loading Whisper model…' :
+            stage === 'decoding' ? 'Preparing audio…' : 'Transcribing on your PC…') + pct;
+        }
+      });
+      let transcript = '';
+      for await (const segment of activeStream) transcript += (segment.text || '') + ' ';
+      activeStream = null;
+      transcript = transcript.trim();
+      if (transcript) handle(transcript);
+      if (listening) $('hint').textContent = 'Listening — speech is processed locally on this PC.';
+    } catch (error) {
+      activeStream = null;
+      if (listening) showSpeechError(error.message || 'Local Whisper transcription failed. Try restarting the microphone.');
     }
-    const text = (data.text || '').trim();
-    if (text) handle(text);
-  } catch (error) {
-    if (listening) showSpeechError(error.message || 'Could not reach the transcription server. Check your connection.');
+  }
+  processingQueue = false;
+}
+
+function handle(text){
+  text = String(text || '').replace(/\\s+/g, ' ').trim();
+  if (!text) return;
+  $('heard').textContent = text;
+
+  if (cfg.all) {
+    queue(text);
+    return;
+  }
+
+  const lower = text.toLocaleLowerCase();
+  if (cfg.quick) {
+    const phrase = phrases.find(p => p.say && p.say.trim() &&
+      lower.includes(p.say.trim().toLocaleLowerCase()));
+    if (phrase && phrase.send && phrase.send.trim()) {
+      send(phrase.send.trim(), 'phrase');
+      return;
+    }
+  }
+
+  const trigger = (cfg.trigger || '').trim();
+  if (!trigger) return;
+  const index = lower.indexOf(trigger.toLocaleLowerCase());
+  if (index !== -1) {
+    const message = text.slice(index + trigger.length).trim().replace(/^[,.:;!?-]\\s*/, '');
+    if (message) send(message, 'voice');
   }
 }
 
 function startRecorder(stream){
   if (!listening) return;
+  let current;
   try {
-    recorder = new MediaRecorder(stream, mimeType ? {mimeType} : undefined);
+    current = new MediaRecorder(stream, mimeType ? {mimeType} : undefined);
+    recorder = current;
   } catch (error) {
     listening = false; updateMic();
     stream.getTracks().forEach(track => track.stop());
     showSpeechError('This browser cannot record microphone audio. Try the latest Chrome or Edge.');
     return;
   }
-  let chunks = [];
-  recorder.ondataavailable = event => { if (event.data && event.data.size) chunks.push(event.data); };
-  recorder.onerror = () => showSpeechError('Microphone recording failed. Check microphone permissions.');
-  recorder.onstop = () => {
-    const blob = new Blob(chunks, {type:recorder.mimeType || mimeType || 'audio/webm'});
-    chunks = [];
+  const chunks = [];
+  current.ondataavailable = event => { if (event.data && event.data.size) chunks.push(event.data); };
+  current.onerror = () => showSpeechError('Microphone recording failed. Check microphone permissions.');
+  current.onstop = () => {
+    const blob = new Blob(chunks, {type:current.mimeType || mimeType || 'audio/webm'});
     if (listening) startRecorder(stream);
-    if (blob.size) transcribe(blob);
+    if (blob.size) enqueueTranscription(blob);
   };
-  recorder.start();
-  // Each segment is a standalone recording that the transcription API can decode.
+  current.start();
   recordingTimer = setTimeout(() => {
-    if (recorder && recorder.state === 'recording') recorder.stop();
+    if (current.state === 'recording') current.stop();
   }, 5000);
 }
 
 async function startMic(){
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-    showSpeechError('Microphone recording is unavailable. Open this site in HTTPS using Chrome or Edge.');
+    showSpeechError('Microphone recording is unavailable. Open this site over HTTPS in Chrome or Edge.');
     return;
   }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({audio:{
       echoCancellation:true, noiseSuppression:true, autoGainControl:true
     }});
-    listening = true; updateMic(); $('hint').textContent = 'Listening — transcribing in short segments…';
+    listening = true; updateMic();
+    $('hint').textContent = 'Listening — first use downloads Whisper Tiny (~120 MB). Audio stays on this PC.';
     startRecorder(stream);
   } catch (error) {
     listening = false; updateMic();
